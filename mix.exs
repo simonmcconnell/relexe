@@ -8,7 +8,7 @@ defmodule Relexe.MixProject do
     [
       app: :relexe,
       version: @version,
-      elixir: "~> 1.13",
+      elixir: "~> 1.17",
       deps: deps(),
       description: "Generate custom release executables (i.e. not scripts) with a CLI",
       package: [
@@ -35,8 +35,7 @@ defmodule Relexe.MixProject do
 
   defp deps do
     [
-      {:burrito,
-       github: "burrito-elixir/burrito", ref: "8f25957ccb15073c876c1797a9315902effb05c5"},
+      {:burrito, "~> 1.6.0"},
       {:ex_doc, "~> 0.28", only: :dev, runtime: false}
     ]
   end

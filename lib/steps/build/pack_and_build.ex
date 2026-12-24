@@ -52,7 +52,7 @@ defmodule Relexe.Steps.Build.PackAndBuild do
       "-femit-bin=#{output}"
     ]
 
-    case System.cmd("zig", args, cd: build_dir, into: IO.stream()) do
+    case System.cmd(Relexe.Utils.zig(), args, cd: build_dir, into: IO.stream()) do
       {_, 0} ->
         %Context{context | self_dir: build_dir}
 

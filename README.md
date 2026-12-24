@@ -16,7 +16,7 @@ scoop install extras/vcredist2022 zig@0.9.1
 scoop hold zig
 ```
 
-The launcher currently builds with Zig 0.9.1. Burrito’s Windows cross-build path also requires 7-Zip.
+The launcher currently builds with Zig 0.9.1. Set `RELEXE_ZIG` to its executable path if another Zig version is on PATH. Burrito’s Windows cross-build path also requires 7-Zip.
 
 Create a release in `mix.exs` like so:
 

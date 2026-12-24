@@ -36,6 +36,7 @@ defmodule Relexe.HelpTest do
         target: target(),
         work_dir: "",
         self_dir: "",
+        extra_build_env: [],
         halted: false,
         mix_release: %Mix.Release{
           name: :lies,
@@ -103,6 +104,7 @@ defmodule Relexe.HelpTest do
         target: target(),
         work_dir: "",
         self_dir: "",
+        extra_build_env: [],
         halted: false,
         mix_release: %Mix.Release{
           name: :lies,
