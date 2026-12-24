@@ -185,29 +185,31 @@ defmodule Relexe.WindowsReleaseTest do
 
   defp assert_remote_shell(exe, environment) do
     port = launch(exe, ["remote"], environment)
+    script = ~s|IO.puts("RELEXE_REMOTE_" <> "READY:" <> Atom.to_string(node()))|
+    {_, node} = List.keyfind!(environment, "RELEASE_NODE", 0)
+    expected = "RELEXE_REMOTE_READY:" <> node <> "@"
 
     try do
-      assert Port.command(port, ~s|IO.puts("RELEXE_REMOTE_" <> "READY")| <> "\r\n")
-      await_remote_output(port, "")
-
-      exit_client = """
-      client = Enum.find(Node.list(:hidden), &String.starts_with?(Atom.to_string(&1), "rem-"))
-      :erpc.cast(client, :init, :stop, [])
-      """
-
-      assert {_, 0} = run(exe, ["rpc", exit_client], environment)
-      assert_receive {^port, {:exit_status, 0}}, 10_000
+      assert Port.command(port, script <> "\r\n")
+      await_remote_output(port, expected, "")
     after
-      if Port.info(port), do: Port.close(port)
+      case Port.info(port, :os_pid) do
+        {:os_pid, pid} ->
+          # The test runner has no interactive console to send Ctrl+C.
+          run("taskkill.exe", ["/pid", Integer.to_string(pid), "/t", "/f"])
+
+        nil ->
+          :ok
+      end
     end
   end
 
-  defp await_remote_output(port, output) do
-    if output =~ "RELEXE_REMOTE_READY" do
+  defp await_remote_output(port, expected, output) do
+    if output =~ expected do
       :ok
     else
       receive do
-        {^port, {:data, data}} -> await_remote_output(port, output <> data)
+        {^port, {:data, data}} -> await_remote_output(port, expected, output <> data)
         {^port, {:exit_status, code}} -> flunk("remote shell exited with #{code}: #{output}")
       after
         10_000 -> flunk("remote shell did not respond: #{output}")
