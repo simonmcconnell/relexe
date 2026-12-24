@@ -2,28 +2,12 @@ defmodule Relexe.Steps.Build.EnvVars do
   alias Burrito.Builder.Context
   alias Burrito.Builder.Step
 
-  require EEx
-
   @behaviour Step
 
   @impl Step
   def execute(%Context{} = context) do
-    app_path = File.cwd!()
-    target_name = Atom.to_string(context.target.alias)
-
-    output_dir =
-      Path.join(app_path, [
-        "relexe_out",
-        "/#{target_name}",
-        "/releases",
-        "/#{context.mix_release.version}"
-      ])
-
+    output_dir = Path.join([context.work_dir, "releases", context.mix_release.version])
     create_dotenvs(context, output_dir)
-
-    # remove the Mix Release files
-    Path.join(output_dir, "env.bat") |> File.rm!()
-    Path.join(output_dir, "env.sh") |> File.rm!()
 
     context
   end
@@ -49,7 +33,7 @@ defmodule Relexe.Steps.Build.EnvVars do
       File.write!(dotenv_path, default)
     end
 
-    Enum.each(context.mix_release.options[:relexe][:commands], fn cmd ->
+    Enum.each(context.mix_release.options[:relexe][:commands] || [], fn cmd ->
       create_command_dotenv_from_eex(context, output_dir, cmd)
     end)
 
@@ -80,6 +64,7 @@ defmodule Relexe.Steps.Build.EnvVars do
         name when is_atom(name) -> name
         name when is_binary(name) -> name
         {name, _opts} -> name
+        opts when is_list(opts) -> Keyword.fetch!(opts, :name)
       end
 
     app_path = File.cwd!()
@@ -97,8 +82,9 @@ defmodule Relexe.Steps.Build.EnvVars do
     end
   end
 
-  defp create_dotenv(context, path, [{k, v} | _] = env)
-       when is_atom(k) and is_binary(v) do
+  defp create_dotenv(_context, _path, []), do: :ok
+
+  defp create_dotenv(context, path, env) do
     line_ending = if context.target.os == :windows, do: "\r\n", else: "\n"
 
     contents =

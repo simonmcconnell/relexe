@@ -35,7 +35,8 @@ defmodule Relexe.MixProject do
 
   defp deps do
     [
-      {:burrito, github: "burrito-elixir/burrito"},
+      {:burrito,
+       github: "burrito-elixir/burrito", ref: "8f25957ccb15073c876c1797a9315902effb05c5"},
       {:ex_doc, "~> 0.28", only: :dev, runtime: false}
     ]
   end

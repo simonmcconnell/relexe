@@ -106,6 +106,10 @@ pub const DotEnv = struct {
                 },
                 .ValueBegin => switch (c) {
                     ' ', '\t' => {},
+                    '\n', '\r' => {
+                        try self.map.put(key.?, "");
+                        state = .SkipWhitespace;
+                    },
                     '\'' => {
                         state = .SingleQuote;
                         start = i + 1;
@@ -135,21 +139,20 @@ pub const DotEnv = struct {
                 try self.map.put(key.?, str[start..]);
                 return;
             },
-            .Key,
-            .Equals,
-            .ValueBegin,
-            => return Error.SyntaxError,
-            .SingleQuote, .DoubleQuote => return Error.QuoteNotClosed,
+            .ValueBegin => try self.map.put(key.?, ""),
+            .Key, .Equals => return Error.SyntaxError,
+            .SingleQuote, .DoubleQuote => return error.QuoteNotClosed,
         }
     }
 };
 
 fn testDotEnvOk(str: []const u8, expect: BufMap) !void {
     var allocator = testing.allocator;
-    var dotenvkv = DotEnv.init(allocator, str);
+    var dotenvkv = DotEnv.init(allocator);
     defer dotenvkv.deinit();
 
-    var actual = try dotenvkv.parse();
+    try dotenvkv.parse(str);
+    const actual = &dotenvkv.map;
     var iter = expect.iterator();
 
     while (iter.next()) |entry| {
@@ -174,6 +177,10 @@ test "DotEnv" {
     try testDotEnvOk("A=42\r\n", expected);
     try testDotEnvOk(" A = 42 ", expected);
     try testDotEnvOk("\tA\t=\t42\t", expected);
+
+    try expected.put("A", "");
+    try testDotEnvOk("A=", expected);
+    try testDotEnvOk("A=\r\n", expected);
 
     expected.remove("A");
     try expected.put("B", "quoted string");

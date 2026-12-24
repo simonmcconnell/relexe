@@ -1,105 +1,141 @@
 const build_options = @import("build_options");
+const builtin = @import("builtin");
 const std = @import("std");
 const fs = std.fs;
-const log = std.log;
 const mem = std.mem;
-
 const DotEnv = @import("dotenv.zig").DotEnv;
 const utils = @import("utils.zig");
-const fatal = utils.fatal;
 
 pub const Release = struct {
-    boot_script: []const u8,
-    boot_script_clean: []const u8,
-    command: []const u8,
-    cookie: []const u8,
-    distribution: []const u8,
+    allocator: mem.Allocator,
+    env: std.BufMap,
     erts_vsn: []const u8,
-    extra: []const u8,
-    mode: []const u8,
-    name: []const u8,
-    node: []const u8,
-    prog: []const u8,
-    remote_vm_args: []const u8,
-    root: []const u8,
-    sys_config: []const u8,
-    tmp: []const u8,
-    vm_args: []const u8,
-    vsn: []const u8,
     vsn_dir: []const u8,
+    root: []const u8,
+
+    pub fn get(self: Release, key: []const u8) []const u8 {
+        return self.env.get(key).?;
+    }
+
+    pub fn path(self: Release, parts: []const []const u8) ![]const u8 {
+        return fs.path.join(self.allocator, parts);
+    }
+
+    pub fn executable(self: Release, name: []const u8) ![]const u8 {
+        const erts_dir = try std.fmt.allocPrint(self.allocator, "erts-{s}", .{self.erts_vsn});
+        const bundled = try self.path(&.{ self.root, erts_dir, "bin", name });
+        fs.accessAbsolute(bundled, .{}) catch |err| switch (err) {
+            error.FileNotFound => return name,
+            else => return err,
+        };
+        return bundled;
+    }
+
+    pub fn runtimeConfig(self: *Release) !void {
+        const config = self.get("RELEASE_SYS_CONFIG");
+        const source = try std.fmt.allocPrint(self.allocator, "{s}.config", .{config});
+        const contents = try fs.cwd().readFileAlloc(self.allocator, source, std.math.maxInt(usize));
+        if (mem.indexOf(u8, contents, "RUNTIME_CONFIG=true") == null) return;
+
+        const tmp = self.get("RELEASE_TMP");
+        try fs.cwd().makePath(tmp);
+        const stem = try std.fmt.allocPrint(self.allocator, "{s}-{x}.runtime", .{
+            build_options.RELEASE_NAME, std.crypto.random.int(u64),
+        });
+        const copy = try self.path(&.{ tmp, stem });
+        const destination = try std.fmt.allocPrint(self.allocator, "{s}.config", .{copy});
+        const file = try fs.cwd().createFile(destination, .{ .exclusive = true });
+        defer file.close();
+        try file.writeAll(contents);
+        try self.env.put("RELEASE_SYS_CONFIG", copy);
+    }
 };
 
-// TODO: handle possibility of RUNTIME_CONFIG=true in `sys.config`
+pub fn init(allocator: mem.Allocator, prog: []const u8, command: []const u8) !Release {
+    const root = try fs.path.resolve(allocator, &.{ try fs.selfExeDirPathAlloc(allocator), ".." });
+    const versions = try utils.read(allocator, &.{ root, "releases", "start_erl.data" }, 1024);
+    var tokens = mem.tokenize(u8, versions, " \t\r\n");
+    const erts_vsn = tokens.next() orelse return error.InvalidStartErlData;
+    const default_version = tokens.next() orelse return error.InvalidStartErlData;
+    var env = try std.process.getEnvMap(allocator);
+    if (builtin.os.tag == .windows) {
+        // Windows lookups are case-insensitive. Normalize before applying overrides.
+        var normalized = std.BufMap.init(allocator);
+        var entries = env.iterator();
+        while (entries.next()) |entry| {
+            const key = try std.ascii.allocUpperString(allocator, entry.key_ptr.*);
+            try normalized.put(key, entry.value_ptr.*);
+        }
+        env.deinit();
+        env = normalized;
+    }
 
-pub fn init(allocator: std.mem.Allocator, prog: []const u8, command: []const u8) !Release {
-    const release_root = try fs.path.resolve(allocator, &[_][]const u8{ try fs.selfExeDirPathAlloc(allocator), "../" });
+    const version = nonempty(env, "RELEASE_VSN") orelse default_version;
+    const vsn_dir = try fs.path.join(allocator, &.{ root, "releases", version });
+    try fs.accessAbsolute(vsn_dir, .{});
 
-    // read erts and release versions from /releases/start_erl.data
-    const start_erl_data = try utils.read(allocator, &[_][]const u8{ release_root, "releases/start_erl.data" }, 128);
-    var split = mem.split(u8, start_erl_data, " ");
-    const erts_vsn = split.next() orelse fatal("failed to read erts version", .{});
-    const release_vsn = split.next() orelse fatal("failed to read release version", .{});
-    const release_vsn_dir = try fs.path.join(allocator, &[_][]const u8{ release_root, "releases", release_vsn });
-
-    // load values from .env.<command> or .env in release version directory
-    const dotenv_command = try std.fmt.allocPrint(allocator, ".env.{s}", .{command});
-    const dotenv_command_path = try fs.path.join(allocator, &[_][]const u8{ release_vsn_dir, dotenv_command });
-    const dotenv_path = try fs.path.join(allocator, &[_][]const u8{ release_vsn_dir, ".env" });
-    var dotenv: DotEnv = DotEnv.init(allocator);
-    defer dotenv.deinit();
-
-    if (fs.cwd().openFile(dotenv_command_path, .{})) |file| {
-        defer file.close();
-        const bytes_read = try file.reader().readAllAlloc(allocator, 1_000_000);
-        try dotenv.parse(bytes_read);
-        // TODO: print that the .env file is busted and provide some context
-    } else |_| {
-        if (fs.cwd().openFile(dotenv_path, .{})) |file| {
-            defer file.close();
-            const bytes_read = try file.reader().readAllAlloc(allocator, 1_000_000);
-            try dotenv.parse(bytes_read);
-            // TODO: print that the .env file is busted and provide some context
-        } else |_| {
-            log.debug(".env not found", .{});
+    const override_file = try std.fmt.allocPrint(allocator, ".env.{s}", .{command});
+    const override_path = try fs.path.join(allocator, &.{ vsn_dir, override_file });
+    const default_path = try fs.path.join(allocator, &.{ vsn_dir, ".env" });
+    if ((try readEnv(allocator, override_path)) orelse (try readEnv(allocator, default_path))) |contents| {
+        var dotenv = DotEnv.init(allocator);
+        defer dotenv.deinit();
+        try dotenv.parse(contents);
+        var entries = dotenv.map.iterator();
+        while (entries.next()) |entry| {
+            const key = if (builtin.os.tag == .windows)
+                try std.ascii.allocUpperString(allocator, entry.key_ptr.*)
+            else
+                entry.key_ptr.*;
+            try env.put(key, entry.value_ptr.*);
         }
     }
 
-    // zig fmt: off
-    const default_release_cookie  = try utils.read(allocator, &[_][]const u8{ release_root, "releases", "COOKIE" }, 128);
-    const default_release_tmp     = try fs.path.join(allocator, &[_][]const u8{ release_root,    "tmp" });
-    const default_release_vm_args = try fs.path.join(allocator, &[_][]const u8{ release_vsn_dir, "vm.args" });
-    const default_remote_vm_args  = try fs.path.join(allocator, &[_][]const u8{ release_vsn_dir, "remote.vm.args" });
-    const default_sys_config      = try fs.path.join(allocator, &[_][]const u8{ release_vsn_dir, "sys" });
+    try env.put("RELEASE_ROOT", root);
+    try env.put("RELEASE_COMMAND", command);
+    try env.put("RELEASE_VSN", version);
+    try env.put("RELEASE_VSN_DIR", vsn_dir);
+    try env.put("ERTS_VSN", erts_vsn);
+    try setDefault(&env, "RELEASE_PROG", fs.path.basename(prog));
+    try setDefault(&env, "RELEASE_NAME", build_options.RELEASE_NAME);
+    try setDefault(&env, "RELEASE_NODE", env.get("RELEASE_NAME").?);
+    if (nonempty(env, "RELEASE_COOKIE") == null) {
+        const cookie = try utils.read(allocator, &.{ root, "releases", "COOKIE" }, 1024);
+        try env.put("RELEASE_COOKIE", mem.trimRight(u8, cookie, "\r\n"));
+    }
+    try setDefault(&env, "RELEASE_MODE", "embedded");
+    try setDefault(&env, "RELEASE_DISTRIBUTION", "sname");
+    try setDefault(&env, "RELEASE_TMP", try fs.path.join(allocator, &.{ root, "tmp" }));
+    try setDefault(&env, "RELEASE_VM_ARGS", try fs.path.join(allocator, &.{ vsn_dir, "vm.args" }));
+    try setDefault(&env, "RELEASE_REMOTE_VM_ARGS", try fs.path.join(allocator, &.{ vsn_dir, "remote.vm.args" }));
+    try setDefault(&env, "RELEASE_SYS_CONFIG", try fs.path.join(allocator, &.{ vsn_dir, "sys" }));
+    try setDefault(&env, "RELEASE_BOOT_SCRIPT", "start");
+    try setDefault(&env, "RELEASE_BOOT_SCRIPT_CLEAN", "start_clean");
 
-    return Release{
-        .boot_script       = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_BOOT_SCRIPT", "start")),
-        .boot_script_clean = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_BOOT_SCRIPT_CLEAN", "start_clean")),
-        .command           = command,
-        .cookie            = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_COOKIE", default_release_cookie)),
-        .distribution      = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_DISTRIBUTION", "sname")),
-        .erts_vsn          = erts_vsn,
-        .extra             = "",
-        .mode              = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_MODE", "embedded")),
-        .name              = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_NAME", build_options.RELEASE_NAME)),
-        .node              = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_NODE", build_options.RELEASE_NAME)),
-        .prog              = prog,
-        .remote_vm_args    = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_REMOTE_VM_ARGS", default_remote_vm_args)),
-        .root              = release_root,
-        .sys_config        = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_SYS_CONFIG", default_sys_config)),
-        .tmp               = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_TMP", default_release_tmp)),
-        .vm_args           = try allocator.dupe(u8, getEnv(allocator, &dotenv.map, "RELEASE_VM_ARGS", default_release_vm_args)),
-        .vsn               = release_vsn,
-        .vsn_dir           = release_vsn_dir,
-    };
-    // zig fmt: on
+    const distribution = env.get("RELEASE_DISTRIBUTION").?;
+    if (!mem.eql(u8, distribution, "none") and !mem.eql(u8, distribution, "name") and !mem.eql(u8, distribution, "sname")) {
+        utils.fatal("Expected RELEASE_DISTRIBUTION to be sname, name, or none, got: {s}", .{distribution});
+    }
+    const mode = env.get("RELEASE_MODE").?;
+    if (!mem.eql(u8, mode, "embedded") and !mem.eql(u8, mode, "interactive")) {
+        utils.fatal("Expected RELEASE_MODE to be embedded or interactive, got: {s}", .{mode});
+    }
 
+    return Release{ .allocator = allocator, .env = env, .erts_vsn = erts_vsn, .vsn_dir = vsn_dir, .root = root };
 }
 
-// get the value from the map or the environment or the provided default
-fn getEnv(allocator: std.mem.Allocator, map: *std.BufMap, key: []const u8, default: []const u8) []const u8 {
-    if (map.get(key)) |value| {
-        return value;
-    } else {
-        return std.process.getEnvVarOwned(allocator, key) catch default;
-    }
+fn nonempty(env: std.BufMap, key: []const u8) ?[]const u8 {
+    const value = env.get(key) orelse return null;
+    return if (value.len == 0) null else value;
+}
+
+fn setDefault(env: *std.BufMap, key: []const u8, value: []const u8) !void {
+    if (nonempty(env.*, key) == null) try env.put(key, value);
+}
+
+fn readEnv(allocator: mem.Allocator, path: []const u8) !?[]const u8 {
+    return fs.cwd().readFileAlloc(allocator, path, 1_000_000) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
 }
