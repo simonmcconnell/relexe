@@ -1,0 +1,51 @@
+name: Windows release compatibility
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - elixir: '1.20.1'
+            otp: '28.5.0.2'
+            config_reboot: '1'
+          - elixir: '1.20.5'
+            otp: '28.5.0.4'
+            config_reboot: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
+          version-type: strict
+      - name: Set up Zig
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'zig.zip'
+          Invoke-WebRequest 'https://ziglang.org/download/0.9.1/zig-windows-x86_64-0.9.1.zip' -OutFile $archive
+          Expand-Archive $archive -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP 'zig-windows-x86_64-0.9.1' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - run: mix deps.get
+      - run: mix test
+      - name: Build and test a Windows Mix release
+        working-directory: integration/windows_release
+        env:
+          RELEXE_TEST_REBOOT: ${{ matrix.config_reboot }}
+        shell: pwsh
+        run: |
+          $env:MIX_ENV = 'prod'
+          mix release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RELEXE_TEST_RELEASE = Join-Path $PWD '_build/relexe fixture'
+          elixir ../windows_release.exs
+          exit $LASTEXITCODE

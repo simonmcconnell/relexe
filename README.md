@@ -3,20 +3,20 @@
 ## About
 <!-- MDOC !-->
 
-Generate a [Mix Release](https://hexdocs.pm/mix/Mix.Tasks.Release.html) with a **binary executable** launcher, instead of batch/shell scripts.
+Generate a [Mix Release](https://hexdocs.pm/mix/Mix.Tasks.Release.html) with a **binary executable** launcher. Windows packages include the Mix-generated batch launcher and its helpers for existing callers.
 
 `Relexe` uses [Burrito](https://github.com/burrito-elixir/burrito) with a modified build phase.  The build phase uses Zig to build an executable launcher with your defined CLI.  The CLI can include some or all of the usual commands plus any custom `eval` and/or `rpc` commands you define.
 
 ## Usage
 
-Install the pre-requisites (using [scoop](https://scoop.sh/)):
+For a native Windows build, install Zig 0.9.1 and the Visual C++ runtime using [Scoop](https://scoop.sh/):
 
 ```powershell
-scoop install 7zip extras/vcredist2022 zig@0.9.1
+scoop install extras/vcredist2022 zig@0.9.1
 scoop hold zig
 ```
 
-We hold Zig at version `0.9.1` as `relexe` hasn't been tested on anything newer.
+The launcher currently builds with Zig 0.9.1. Set `RELEXE_ZIG` to its executable path if another Zig version is on PATH. Burrito’s Windows cross-build path also requires 7-Zip.
 
 Create a release in `mix.exs` like so:
 
@@ -63,7 +63,7 @@ def project do
 end
 ```
 
-Run `mix release` and you'll have `bananas.exe` in the `bin` folder of your release.  The environment variables specified in `env` are written to `releases/<version>/.env`, which is checked when starting your app.  See Environment Variables for more details.
+Run `mix release` to create `relexe_out/windows/bin/bananas.exe`. A native build also places the executable in the Mix release's `bin` directory. The executable reads the process environment and the selected `.env` file. The retained `.bat` launcher reads `env.bat`.
 
 The `help` for this example would be:
 
@@ -106,7 +106,7 @@ One of the main goals of this project is to create a release executable with cus
 
 ### Built-in Commands
 
-The default commands are the same commands included with a regular `Mix` release, except that `install`, which installs a Windows service is replaced by `service add`.  The default commands are `start start_iex service eval rpc remote restart stop pid version` on Windows and `start start_iex daemon daemon_iex eval rpc remote restart stop pid version` on Unixesque OSes.
+The default commands are the same commands included with a regular `Mix` release, except that `install`, which installs a Windows service is replaced by `service add`.  The default Windows commands are `start start_iex service eval rpc remote restart stop pid version`.
 
 #### Windows Service
 
@@ -114,7 +114,7 @@ The Windows Service controls are managed through the release executable.  In a `
 
 ### `eval` and `rpc` Commands
 
-`eval` and `rpc` commands are defined as a three-element keyword list with a `name`, `help` string and `eval` or `rpc` command.  The command can be either a straight function call, e.g. `Bananas.Release.migrate()`, or a `{Module, :function, [arg_names]}` tuple, e.g. `{Bananas.Release, :create_admin, [:username, :password]}`.  An MFA command will prompt the user for each argument value, as it is not feasible to handle args on the command line in Windows.
+`eval` and `rpc` commands are defined as a three-element keyword list with a `name`, `help` string and `eval` or `rpc` command.  The command can be either a straight function call, e.g. `Bananas.Release.migrate()`, or a `{Module, :function, [arg_names]}` tuple, e.g. `{Bananas.Release, :create_admin, [:username, :password]}`.  Pass values as arguments or omit all values to use the interactive prompts. Built-in `eval` and `rpc` accept the expression as the first argument and prompt when it is omitted. `eval` passes subsequent arguments through to `System.argv/0`.
 
 ```elixir
 # Function call
@@ -219,10 +219,25 @@ TODO
 | windows service control | `<release>.bat install` then through `erlsrv.exe` | non-goal, i.e. DIY, e.g. NSSM | `<release>.exe service` CLI |
 | run laucher w/o args    | `help`                                            | `start`                       | `start` or `help`           |
 
+## Windows compatibility tests
+
+The Windows suite builds a fixture with `mix release` and exercises the accompanying batch launcher and executable. Run it in an elevated PowerShell with an x64 Elixir/OTP installation and Zig 0.9.1 on PATH.
+
+```powershell
+mix deps.get
+mix test
+Push-Location integration/windows_release
+$env:MIX_ENV = 'prod'
+mix release --overwrite
+$env:RELEXE_TEST_RELEASE = Join-Path $PWD 'relexe_out/windows'
+elixir ../windows_release.exs
+Pop-Location
+```
+
+The service test registers and removes a uniquely named service. The [Windows workflow](.github/workflows/windows-release.yml) covers Elixir 1.20.1 and 1.20.5 on OTP 28.
+
 ## TODO
 
-- [ ] CI
-- [ ] tests for `EnvVars`
 - [ ] rename erl.exe and change icon
 - [ ] test on macos & linux
 - [ ] plugins

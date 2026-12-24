@@ -39,3 +39,7 @@ build.zig
 /examples/**/.elixir_ls/
 /examples/**/deps/
 /examples/**/relexe_out/
+
+/src/zig-cache/
+/integration/**/_build/
+/integration/**/relexe_out/

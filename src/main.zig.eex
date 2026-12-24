@@ -1,207 +1,144 @@
-const build_options = @import("build_options");
-const builtin = @import("builtin");
 const std = @import("std");
-const debug = std.debug;
-const fmt = std.fmt;
-const fs = std.fs;
 const mem = std.mem;
-const process = std.process;
-
-const Allocator = mem.Allocator;
-const BufMap = std.BufMap;
-const String = @import("zig-string").String;
-const DotEnv = @import("dotenv.zig").DotEnv;
-
+const eql = mem.eql;
 const release = @import("release.zig");
 const service = @import("service.zig");
 const elixir = @import("elixir.zig");
-const utils = @import("utils.zig");
-const fatal = utils.fatal;
-const Release = release.Release;
-const SliceIterator = utils.SliceIterator;
+const fatal = @import("utils.zig").fatal;
 
-pub fn main() anyerror!void {
+const Command = struct {
+    name: []const u8,
+    builtin: ?Builtin = null,
+    kind: ?elixir.Command = null,
+    expression: []const u8 = "",
+    mfa: ?MFA = null,
+    children: []const Command = &.{},
+};
+const Builtin = enum { start, start_iex, stop, restart, pid, remote, eval, rpc, service, version };
+const MFA = struct {
+    call: []const u8,
+    prompts: []const []const u8,
+};
+const commands = [_]Command{
+<%= IO.iodata_to_binary(Enum.map(@commands, &zig_command/1)) %>
+};
+
+pub fn main() !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    var allocator = arena.allocator();
+    const allocator = arena.allocator();
 
     const stdout = std.io.getStdOut().writer();
-    <%= if Enum.any?(@commands, fn
-            %Commands.Command{name: name} -> name in ["eval", "rpc"]
-            %_{expr: {_, _, _}}           -> true
-            _                             -> false
-            end) do %>
-    const stdin = std.io.getStdIn().reader();
-    var buf = std.io.bufferedReader(stdin);
-    var rdr = buf.reader();
-    <% end %>
-
-    const args = try process.argsAlloc(allocator);
-    const command = if (args.len > 1) args[1] else "<%= @default_command %>";
-    const command_args = args[2..];
-
-    // load release information from release files, .env and environment
-    var r = try release.init(allocator, args[0], command);
-
-    // CLI
-    if (isHelp(command)) {
-        if (command_args.len == 0) try stdout.writeAll(usage("help")) else try stdout.writeAll(usage(command_args[0]));
-    } else if (mem.eql(u8, command, "version")) {
-        try stdout.print("{s} {s}", .{ r.name, r.vsn });
-    <%= for command <- @commands do %>
-        <%= case command do %>
-            <% %Commands.Command{hidden: hidden} = cmd -> %>
-                <%= case cmd.name do %>
-                    <% "start" -> %>
-                        } else if (mem.eql(u8, command, "start")) {
-                            r.extra = "--no-halt";
-                            try elixir.start(allocator, r);
-
-                    <% "start_iex" -> %>
-                        } else if (mem.eql(u8, command, "start_iex")) {
-                            if (builtin.os.tag == .windows) r.extra = "--werl";
-                            try elixir.iex(allocator, r, command_args[0..]);
-
-                    <% "stop" -> %>
-                        } else if (mem.eql(u8, command, "stop")) {
-                            try elixir.stop(allocator, r);
-
-                    <% "restart" -> %>
-                        } else if (mem.eql(u8, command, "restart")) {
-                            try elixir.restart(allocator, r);
-
-                    <% "pid" -> %>
-                        } else if (mem.eql(u8, command, "pid")) {
-                            try elixir.pid(allocator, r);
-
-                    <% "remote" -> %>
-                        } else if (mem.eql(u8, command, "pid")) {
-                            try elixir.remote(allocator, r);
-
-                    <% "eval" -> %>
-                        } else if (mem.eql(u8, command, "eval")) {
-                            try stdout.print("eval command: ", .{});
-                            if (try rdr.readUntilDelimiterOrEofAlloc(allocator, '\n', 4096)) |user_input| {
-                                try elixir.eval(allocator, r, trimCrFromEnd(user_input))<%= if not hidden do %> else try stdout.writeAll(usage("eval"))<% end %>;
-                            } else {
-                                try stdout.print("Bad input!", .{});
-                            }
-
-                    <% "rpc" -> %>
-                        } else if (mem.eql(u8, command, "rpc")) {
-                            try stdout.print("rpc command: ", .{});
-                            if (try rdr.readUntilDelimiterOrEofAlloc(allocator, '\n', 4096)) |user_input| {
-                                try elixir.rpc(allocator, r, trimCrFromEnd(user_input))<%= if not hidden do %> else try stdout.writeAll(usage("rpc"))<% end %>;
-                            } else {
-                                try stdout.print("Bad input!", .{});
-                            }
-                <% end %>
-
-            <% %Commands.EvalCommand{name: name, expr: expr} when is_binary(expr) -> %>
-                } else if (mem.eql(u8, command, "<%= name %>")) {
-                    try elixir.eval(allocator, r, "<%= expr %>");
-
-            <% %Commands.EvalCommand{name: name, expr: {m, f, a}} -> %>
-                } else if (mem.eql(u8, command, "<%= name %>")) {
-                    const evalArgs = [_][]const u8 { <%= args_string(a) %> };
-                    var argValues: [evalArgs.len][]const u8 = undefined;
-                    for (evalArgs) |arg, i| {
-                        try stdout.print("{s}: ", .{ arg });
-                        if (try rdr.readUntilDelimiterOrEofAlloc(allocator, '\n', 1024)) |user_input| {
-                            argValues[i] = trimCrFromEnd(user_input);
-                        } else {
-                            try stdout.print("{s} too long.  Must be no more than 1024 characters", .{ arg });
-                        }
-                    }
-                    const expr = try fmt.allocPrint(
-                        allocator,
-                        "<%= "#{m}.#{f}(#{args_substitutions(a)})" %>",
-                        .{ <%= for {_, i} <- Enum.with_index(a), do: "argValues[#{i}], " %> },
-                    );
-                    try elixir.eval(allocator, r, expr);
-
-            <% %Commands.RpcCommand{name: name, expr: expr} when is_binary(expr) -> %>
-                } else if (mem.eql(u8, command, "<%= name %>")) {
-                    try elixir.rpc(allocator, r, "<%= expr %>");
-
-            <% %Commands.RpcCommand{name: name, expr: {m, f, a}} -> %>
-                } else if (mem.eql(u8, command, "<%= name %>")) {
-                    const rpcArgs = [_][]const u8 { <%= args_string(a) %> };
-                    var argValues: [rpcArgs.len][]const u8 = undefined;
-                    for (rpcArgs) |arg, i| {
-                        try stdout.print("{s}: ", .{ arg });
-                        if (try rdr.readUntilDelimiterOrEofAlloc(allocator, '\n', 1024)) |user_input| {
-                            argValues[i] = trimCrFromEnd(user_input);
-                        } else {
-                            try stdout.print("{s} too long.  Must no more than 1024 characters", .{ arg });
-                        }
-                    }
-                    const expr = try fmt.allocPrint(
-                        allocator,
-                        "<%= "#{m}.#{f}(#{args_substitutions(a)})" %>",
-                        .{ <%= for {_, i} <- Enum.with_index(a), do: "argValues[#{i}], " %> },
-                    );
-                    try elixir.rpc(allocator, r, expr);
-
-            <% %Commands.CompoundCommand{} = cmd -> %>
-                <%= case cmd.name do %>
-                    <% "service" -> %>
-                    } else if (builtin.os.tag == .windows and mem.eql(u8, command, "service")) {
-                        if (command_args.len == 1) {
-                            if (mem.eql(u8, command_args[0], "add")) {
-                                service.add(allocator, r) catch |err| {
-                                    if (err == error.DistributionError) {
-                                        try stdout.writeAll("RELEASE_DISTRIBUTION is required to add service (i.e. cannot be 'none')");
-                                    } else {
-                                        return err;
-                                    }
-                                };
-                            } else if (mem.eql(u8, command_args[0], "remove")) {
-                                try service.remove(allocator, r);
-                            } else if (mem.eql(u8, command_args[0], "start")) {
-                                try service.start(allocator, r);
-                            } else if (mem.eql(u8, command_args[0], "stop")) {
-                                try service.stop(allocator, r);
-                            } else if (mem.eql(u8, command_args[0], "list")) {
-                                try service.list(allocator, r);
-                            } else if (mem.eql(u8, command_args[0], "help")) {
-                                try service.help(allocator, r);
-                            } else {
-                                try stdout.writeAll(usage("service"));
-                            }
-                        } else {
-                            try stdout.writeAll(usage("service"));
-                        }
-                <% end %>
-            <% end %>
-    <% end %>
-    } else {
-        try stdout.writeAll(usage("help"));
+    const args = try std.process.argsAlloc(allocator);
+    const name = if (args.len > 1) args[1] else "<%= @default_command %>";
+    const rest = try allocator.alloc([]const u8, args.len - std.math.min(args.len, 2));
+    for (rest) |*arg, index| arg.* = args[index + 2];
+    if (isHelp(name)) {
+        return stdout.writeAll(usage(if (rest.len == 0) "help" else rest[0]));
     }
+
+    const command = find(&commands, name) orelse
+        if (eql(u8, name, "version")) Command{ .name = "version", .builtin = .version } else
+        fatal("Unknown command: {s}. Run help for usage.", .{name});
+    if (command.children.len > 0 and (rest.len == 0 or isHelp(rest[0]))) {
+        return stdout.writeAll(usage(name));
+    }
+
+    var rel = try release.init(allocator, args[0], name);
+    if (command.children.len > 0) {
+        const child = find(command.children, rest[0]) orelse
+            fatal("Unknown {s} command: {s}", .{ name, rest[0] });
+        try run(&rel, child, rest[1..]);
+    } else {
+        try run(&rel, command, rest);
+    }
+}
+
+fn run(rel: *release.Release, command: Command, args: []const []const u8) !void {
+    const stdout = std.io.getStdOut().writer();
+    if (command.builtin) |entry| {
+        switch (entry) {
+            .version => try stdout.print("{s} {s}\n", .{ rel.get("RELEASE_NAME"), rel.get("RELEASE_VSN") }),
+            .start => try elixir.run(rel, .start, "", &.{}),
+            .start_iex => try elixir.run(rel, .start_iex, "", args),
+            .remote => try elixir.run(rel, .remote, "", &.{}),
+            .stop => try elixir.run(rel, .rpc, "System.stop()", &.{}),
+            .restart => try elixir.run(rel, .rpc, "System.restart()", &.{}),
+            .pid => try elixir.run(rel, .rpc, "IO.puts(System.pid())", &.{}),
+            .eval, .rpc => {
+                const kind: elixir.Command = if (entry == .rpc) .rpc else .eval;
+                if (args.len != 0 and args[0].len != 0) {
+                    const extra: []const []const u8 = if (entry == .eval) args[1..] else &.{};
+                    try elixir.run(rel, kind, args[0], extra);
+                } else {
+                    try stdout.print("{s} command: ", .{@tagName(entry)});
+                    const expr = try readExpression(rel.allocator);
+                    try elixir.run(rel, kind, expr, &.{});
+                }
+            },
+            .service => {
+                if (args.len == 0 or isHelp(args[0])) return stdout.writeAll(usage(command.name));
+                if (args.len != 1) fatal("Expected one service command", .{});
+                for ([_][]const u8{ "add", "remove", "start", "stop", "list", "help" }) |action| {
+                    if (eql(u8, args[0], action)) return service.run(rel, action);
+                }
+                fatal("Unknown service command: {s}", .{args[0]});
+            },
+        }
+    } else if (command.kind) |kind| {
+        const expr = if (command.mfa) |mfa| try mfaExpression(rel.allocator, mfa, args) else command.expression;
+        const extra: []const []const u8 = if (command.mfa == null and kind == .eval) args else &.{};
+        try elixir.run(rel, kind, expr, extra);
+    }
+}
+
+fn readExpression(allocator: mem.Allocator) ![]const u8 {
+    const line = try std.io.getStdIn().reader().readUntilDelimiterOrEofAlloc(allocator, '\n', 32768);
+    const expression = mem.trimRight(u8, line orelse "", "\r");
+    if (expression.len == 0) fatal("Expected an expression", .{});
+    return expression;
+}
+
+fn mfaExpression(allocator: mem.Allocator, mfa: MFA, args: []const []const u8) ![]const u8 {
+    if (args.len != 0 and args.len != mfa.prompts.len) {
+        fatal("Expected {d} arguments", .{mfa.prompts.len});
+    }
+    const stdout = std.io.getStdOut().writer();
+    var buffered = std.io.bufferedReader(std.io.getStdIn().reader());
+    const stdin = buffered.reader();
+    var expression = std.ArrayList(u8).init(allocator);
+    const writer = expression.writer();
+    try writer.print("{s}(", .{mfa.call});
+    for (mfa.prompts) |prompt, index| {
+        const value = if (args.len != 0) args[index] else value: {
+            try stdout.print("{s}: ", .{prompt});
+            const line = try stdin.readUntilDelimiterOrEofAlloc(allocator, '\n', 4096);
+            break :value mem.trimRight(u8, line orelse fatal("Missing value for {s}", .{prompt}), "\r");
+        };
+        if (index != 0) try writer.writeAll(", ");
+        // Encode data before inserting it into the Elixir expression.
+        const encoder = std.base64.standard.Encoder;
+        const encoded = try allocator.alloc(u8, encoder.calcSize(value.len));
+        try writer.print("Base.decode64!(\"{s}\")", .{encoder.encode(encoded, value)});
+    }
+    try writer.writeByte(')');
+    return expression.items;
+}
+
+fn find(list: []const Command, name: []const u8) ?Command {
+    for (list) |entry| {
+        if (eql(u8, name, entry.name)) return entry;
+    }
+    return null;
 }
 
 fn usage(command: []const u8) []const u8 {
-    if (isHelp(command)) {
-        return <%= @help["help"] %>
-    <%= for command <- @commands do %>
-    } else if (mem.eql(u8, command, "<%= command.name %>")) {
-        return <%= @help[command.name] || @help["help"] %>
-    <% end %>
-    } else {
-        return <%= @help["help"] %>
-    }
+<%= for {name, help} <- Enum.sort(@help), name != "help" do %>
+    if (eql(u8, command, <%= zig_string(name) %>)) return <%= help %>
+<% end %>
+    return <%= @help["help"] %>
 }
 
-// Determines if `command` is help, -h, /?, or --help.
 fn isHelp(command: []const u8) bool {
-    return mem.eql(u8, command, "help") or mem.eql(u8, command, "-h") or mem.eql(u8, command, "--help") or mem.eql(u8, command, "/?");
-}
-
-fn trimCrFromEnd(string: []const u8) []const u8 {
-    const length = string.len;
-    if (string[length - 1] == '\r') {
-        return string[0..length - 1];
-    } else {
-        return string;
-    }
+    return eql(u8, command, "help") or eql(u8, command, "-h") or eql(u8, command, "--help") or eql(u8, command, "/?");
 }

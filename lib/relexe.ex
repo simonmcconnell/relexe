@@ -6,6 +6,8 @@ defmodule Relexe do
 
   alias Burrito.Builder.Log
   alias Burrito.Builder
+  alias Burrito.Steps.{Fetch, Patch}
+  alias Relexe.Steps.ResolveERTS
   alias Relexe.Steps.Build.{PackAndBuild, CopyRelease, EnvVars}
 
   @spec assemble(Mix.Release.t()) :: Mix.Release.t()
@@ -14,7 +16,9 @@ defmodule Relexe do
 
     burrito_options = [
       phases: [
-        build: [PackAndBuild, CopyRelease, EnvVars]
+        fetch: [Fetch.Init, ResolveERTS],
+        patch: [Patch.CopyERTS, Patch.RecompileNIFs],
+        build: [PackAndBuild, EnvVars, CopyRelease]
       ],
       extra_steps: options[:relexe][:extra_steps] || [],
       targets: options[:relexe][:targets] || []
@@ -31,13 +35,10 @@ defmodule Relexe do
   end
 
   defp pre_check(release) do
-    if Enum.any?(~w[zig 7z], &(System.find_executable(&1) == nil)) do
-      Log.error(
-        :build,
-        "You MUST have `zig` and `7zip` installed to use relexe, we couldn't find it in your PATH!"
-      )
+    {version, status} = System.cmd(Relexe.Utils.zig(), ["version"], stderr_to_stdout: true)
 
-      exit(1)
+    if status != 0 or String.trim(version) != "0.9.1" do
+      Mix.raise("Relexe requires Zig 0.9.1. Set RELEXE_ZIG to its executable path.")
     end
 
     # default_command

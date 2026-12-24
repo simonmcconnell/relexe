@@ -18,7 +18,7 @@ defmodule Relexe.Steps.Build.PackAndBuild.Commands do
     @type t :: %__MODULE__{
             name: String.t(),
             help: String.t(),
-            commands: [Relexe.Commands.t()],
+            commands: [Relexe.Steps.Build.PackAndBuild.Commands.t()],
             hidden: boolean
           }
   end
@@ -30,7 +30,7 @@ defmodule Relexe.Steps.Build.PackAndBuild.Commands do
     @type t :: %__MODULE__{
             name: String.t(),
             help: String.t(),
-            expr: String.t() | Commands.mod_fn_args(),
+            expr: String.t() | Relexe.Steps.Build.PackAndBuild.Commands.mod_fn_args(),
             hidden: boolean
           }
   end
@@ -42,7 +42,7 @@ defmodule Relexe.Steps.Build.PackAndBuild.Commands do
     @type t :: %__MODULE__{
             name: String.t(),
             help: String.t(),
-            expr: String.t() | Commands.mod_fn_args(),
+            expr: String.t() | Relexe.Steps.Build.PackAndBuild.Commands.mod_fn_args(),
             hidden: boolean
           }
   end
@@ -81,6 +81,8 @@ defmodule Relexe.Steps.Build.PackAndBuild.Commands do
 
   @doc "Default commands"
   def default, do: @builtin_commands
+  def default(:windows), do: default()
+  def default(_os), do: List.delete(default(), "service")
 
   @doc "Parse the CLI commands defined for the release"
   @spec parse([command], release_name :: String.t(), os) :: [t()]
@@ -91,7 +93,6 @@ defmodule Relexe.Steps.Build.PackAndBuild.Commands do
     commands
     |> Enum.map(&preprocess/1)
     |> Enum.map(&parse_command(&1, release_name, os))
-    |> Enum.reverse()
   end
 
   defp preprocess(name) when is_binary(name),
@@ -106,8 +107,13 @@ defmodule Relexe.Steps.Build.PackAndBuild.Commands do
   defp preprocess({name, _opts}),
     do: raise("command options must be a list - command: #{name}")
 
+  defp preprocess(options) when is_list(options) do
+    {name, options} = Keyword.pop!(options, :name)
+    {ensure_string(name), options}
+  end
+
   defp preprocess(command),
-    do: raise("invalid command: #{command}")
+    do: raise("invalid command: #{inspect(command)}")
 
   defp parse_command({"service", opts}, release_name, :windows) do
     %CompoundCommand{
@@ -125,9 +131,8 @@ defmodule Relexe.Steps.Build.PackAndBuild.Commands do
     }
   end
 
-  # TODO: implement daemon for unix systems
-  defp parse_command("daemon", _command, _release_name, _os) do
-    raise("not implemented")
+  defp parse_command({"service", _opts}, _release_name, _os) do
+    raise ArgumentError, "service is only available on Windows"
   end
 
   defp parse_command({name, opts}, release_name, _os) when name in @builtin_commands do
@@ -178,12 +183,23 @@ defmodule Relexe.Steps.Build.PackAndBuild.Commands do
         struct!(EvalCommand, command)
 
       Keyword.has_key?(opts, :commands) ->
-        if Enum.any?(opts[:commands], &Keyword.has_key?(&1, :commands)) do
+        if Enum.any?(opts[:commands], fn spec ->
+             {_name, sub_options} = preprocess(spec)
+             Keyword.has_key?(sub_options, :commands)
+           end) do
           raise ArgumentError, message: "compound commands cannot be nested"
         end
 
         commands = Keyword.fetch!(opts, :commands)
         parsed_commands = parse(commands, release_name, os)
+
+        unless Enum.all?(
+                 parsed_commands,
+                 &(is_struct(&1, EvalCommand) or is_struct(&1, RpcCommand))
+               ) do
+          raise ArgumentError, "compound subcommands must be eval or rpc commands"
+        end
+
         command = Keyword.put(command, :commands, parsed_commands)
 
         struct!(CompoundCommand, command)

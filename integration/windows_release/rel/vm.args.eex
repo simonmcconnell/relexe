@@ -1,0 +1,3 @@
++S 2:2
+-kernel relexe_probe_vm start_vm
+<%= System.get_env("RELEXE_TEST_VM_FLAGS", "") %>
